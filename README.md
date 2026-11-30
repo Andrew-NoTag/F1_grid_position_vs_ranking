@@ -9,7 +9,7 @@ The project uses historical race results from [F1DB](https://github.com/f1db/f1d
 The planned analysis compares two Bayesian ordered logistic models. One uses starting grid position alone, and the other also includes recent constructor points to account for team competitiveness.
 
 
-#How to run the python 
+## How to run the python 
 
 For the quick test: PYTENSOR_FLAGS="cxx=$HOME/.local/bin/pytensor-clang++" python F1_Final_Project.py --quick
 
