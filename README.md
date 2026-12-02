@@ -11,11 +11,10 @@ The planned analysis compares two Bayesian ordered logistic models. One uses sta
 
 ## How to run the python 
 
-For the quick test: PYTENSOR_FLAGS="cxx=$HOME/.local/bin/pytensor-clang++" python F1_Final_Project.py --quick
+PYTENSOR_FLAGS="cxx=$HOME/.local/bin/pytensor-clang++" python F1_Final_Project.py
 
-For the whole run: PYTENSOR_FLAGS="cxx=$HOME/.local/bin/pytensor-clang++" python F1_Final_Project.py
 
-If there is any issue about the running of C++, copy the following commands to the terminal
+If there is any issue about the running of C++ or run slow, copy the following commands to the terminal
 
 mkdir -p ~/.local/bin
 
