@@ -1,242 +1,155 @@
 
-"""
-Foundations of Data Science - Formula 1 Final Project
+"""F1 Final Project — Bayesian Ordered Logistic Regression."""
 
-Research Question:
-Does starting grid position affect Formula 1 race performance
-after adjusting for constructor points in the previous 5 races?
+import matplotlib
+matplotlib.use("Agg")
 
-X = Starting Grid Advantage
-Y = Final Race Performance (6 ordered categories)
-C = Constructor Points in Previous 5 Races
-
-DAG:
-C -> X -> Y
-C -> Y
-
-Dataset: F1DB
-https://github.com/f1db/f1db
-
-Commands:
-python F1_Final_Project.py --self-test
-python F1_Final_Project.py --quick
-python F1_Final_Project.py
-"""
-
-import argparse
 from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-
+import pymc as pm
+import pytensor.tensor as pt
+import arviz as az
 from scipy import stats
 from scipy.special import expit
 
-
-SEED = 2026
-RNG = np.random.default_rng(SEED)
-
-
-# ============================================================
-# 1. Convert Race Position into Ordered Categories
-# ============================================================
-
-def performance_tier(position):
-
-    # Python uses categories 0-5
-    # 0 = 16th or worse
-    # 1 = 11th-15th
-    # 2 = 8th-10th
-    # 3 = 5th-7th
-    # 4 = 2nd-4th
-    # 5 = 1st
-
-    if position == 1:
-        return 5
-
-    if position <= 4:
-        return 4
-
-    if position <= 7:
-        return 3
-
-    if position <= 10:
-        return 2
-
-    if position <= 15:
-        return 1
-
-    return 0
+RESULTS = Path("Results")
+RESULTS.mkdir(exist_ok=True)
 
 
-# ============================================================
-# 2. Prepare Real Formula 1 Dataset
-# ============================================================
+def make_model(X, C, Y, adjusted=True):
+    # Bayesian ordered logistic regression
+    with pm.Model() as model:
+        bX = pm.Normal("bX", 0, 1)
+        phi = bX * X
 
-def prepare_data(results, start_year=2014, end_year=2025):
+        if adjusted:
+            bC = pm.Normal("bC", 0, 1)
+            phi = phi + bC * C
 
-    required = {
-        "raceId",
-        "year",
-        "round",
-        "driverId",
-        "constructorId",
-        "gridPositionNumber",
-        "positionNumber",
-        "points"
-    }
+        k1 = pm.Normal("k1", 0, 2)
+        delta = pm.HalfNormal("delta", 1.5, shape=4)
 
-    missing = required - set(results.columns)
-
-    if missing:
-        raise ValueError(
-            f"Missing columns: {sorted(missing)}"
+        kappa = pm.Deterministic(
+            "kappa",
+            pt.concatenate([
+                k1[None],
+                k1 + pt.cumsum(delta)
+            ])
         )
 
-    r = results.copy()
-
-    numeric_columns = [
-        "year",
-        "round",
-        "gridPositionNumber",
-        "positionNumber",
-        "points"
-    ]
-
-    for col in numeric_columns:
-        r[col] = pd.to_numeric(
-            r[col], errors="coerce"
+        pm.OrderedLogistic(
+            "Y",
+            eta=phi,
+            cutpoints=kappa,
+            observed=Y,
+            compute_p=False
         )
 
-    r = r.loc[
-        r["year"].between(start_year, end_year)
-    ].copy()
+    return model
 
-    if r.empty:
-        raise ValueError("No records in selected years.")
 
-    if r.duplicated(["raceId", "driverId"]).any():
-        raise ValueError("Duplicate driver-race entries.")
-
-    r["points"] = r["points"].fillna(0)
-
-    # Calculate constructor points per Grand Prix.
-    # Both drivers' points are included.
-
-    team_round = (
-        r.groupby(
-            ["year", "round", "constructorId"],
-            as_index=False
-        )
-        .agg(gp_points=("points", "sum"))
+def sample_tiers(phi, kappa, rng):
+    # Simulate outcomes Y = 0, 1, 2, 3, 4, 5
+    cumulative = expit(
+        kappa[None, :] - phi[:, None]
     )
 
-    # Create a complete calendar for every constructor.
+    return (
+        rng.uniform(size=len(phi))[:, None] > cumulative
+    ).sum(axis=1)
 
-    constructors = r[
-        ["year", "constructorId"]
-    ].drop_duplicates()
 
-    calendar = r[
-        ["year", "round"]
-    ].drop_duplicates()
+def main():
 
-    full = constructors.merge(
-        calendar,
-        on="year",
-        how="inner"
+    # 1. Load F1 data
+
+    df = pd.read_csv(
+        "Data/f1db-races-race-results.csv",
+        low_memory=False
     )
 
-    full = full.merge(
-        team_round,
+    df = df[df["year"].between(2014, 2025)].copy()
+
+    for col in [
+        "round", "gridPositionNumber",
+        "positionNumber", "points"
+    ]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df["points"] = df["points"].fillna(0)
+
+    # Previous five GP constructor points
+
+    team = df.groupby(
+        ["year", "round", "constructorId"],
+        as_index=False
+    )["points"].sum()
+
+    rounds = df[["year", "round"]].drop_duplicates()
+    teams = df[["year", "constructorId"]].drop_duplicates()
+
+    history = teams.merge(rounds, on="year")
+
+    history = history.merge(
+        team,
         on=["year", "round", "constructorId"],
         how="left"
     )
 
-    full["gp_points"] = full["gp_points"].fillna(0)
+    history["points"] = history["points"].fillna(0)
 
-    full = full.sort_values(
+    history = history.sort_values(
         ["year", "constructorId", "round"]
     )
 
-    # Calculate previous 5 GP points.
-    # shift(1) excludes the current race.
-
-    full["previous5_points"] = (
-        full.groupby(
-            ["year", "constructorId"]
-        )["gp_points"]
-        .transform(
-            lambda s: s.shift(1).rolling(
-                5,
-                min_periods=5
-            ).sum()
-        )
+    history["recent_points"] = history.groupby(
+        ["year", "constructorId"]
+    )["points"].transform(
+        lambda s: s.shift(1).rolling(
+            5, min_periods=5
+        ).sum()
     )
 
-    df = r.merge(
-        full[
-            [
-                "year",
-                "round",
-                "constructorId",
-                "previous5_points"
-            ]
+    df = df.merge(
+        history[
+            ["year", "round", "constructorId", "recent_points"]
         ],
         on=["year", "round", "constructorId"],
         how="left",
         validate="many_to_one"
     )
 
-    # Keep races from round 6 onward.
-    # Exclude missing positions.
+    df = df[
+        (df["round"] >= 6)
+        & (df["gridPositionNumber"] >= 1)
+        & (df["positionNumber"] >= 1)
+    ].dropna(
+        subset=[
+            "gridPositionNumber",
+            "positionNumber",
+            "recent_points"
+        ]
+    ).copy()
 
-    keep = (
-        df["round"].ge(6)
-        & df["previous5_points"].notna()
-        & df["gridPositionNumber"].ge(1)
-        & df["positionNumber"].ge(1)
+    # 2. Create outcome Y and standardize X, C
+    # Y=0: 16th+, Y=1: 11th-15th, Y=2: 8th-10th
+    # Y=3: 5th-7th, Y=4: 2nd-4th, Y=5: 1st
+
+    df["Y"] = np.select(
+        [
+            df["positionNumber"] == 1,
+            df["positionNumber"] <= 4,
+            df["positionNumber"] <= 7,
+            df["positionNumber"] <= 10,
+            df["positionNumber"] <= 15
+        ],
+        [5, 4, 3, 2, 1],
+        default=0
     )
 
-    # Exclude recorded retirements.
-
-    if "reasonRetired" in df.columns:
-
-        retired = (
-            df["reasonRetired"]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-            .ne("")
-        )
-
-        keep = keep & ~retired
-
-    df = df.loc[keep].copy()
-
-    if df.empty:
-        raise ValueError(
-            "No observations after filtering."
-        )
-
-    # Create outcome variable.
-
-    df["Y"] = df["positionNumber"].apply(
-        performance_tier
-    ).astype(int)
-
-    # Higher X means a better starting position.
-
-    df["grid_advantage"] = (
-        -df["gridPositionNumber"].astype(float)
-    )
-
-    df["recent_points"] = (
-        df["previous5_points"].astype(float)
-    )
-
-    # Standardize X and C.
+    df["grid_advantage"] = -df["gridPositionNumber"]
 
     x_mean = df["grid_advantage"].mean()
     x_sd = df["grid_advantage"].std()
@@ -244,582 +157,296 @@ def prepare_data(results, start_year=2014, end_year=2025):
     c_mean = df["recent_points"].mean()
     c_sd = df["recent_points"].std()
 
-    if not (x_sd > 0 and c_sd > 0):
-        raise ValueError(
-            "X and C must both have variation."
+    if x_sd <= 0 or c_sd <= 0 or not np.isfinite(
+        [x_sd, c_sd]
+    ).all():
+        raise ValueError("X and C need variation.")
+
+    X = (
+        (df["grid_advantage"] - x_mean) / x_sd
+    ).to_numpy()
+
+    C = (
+        (df["recent_points"] - c_mean) / c_sd
+    ).to_numpy()
+
+    Y = df["Y"].to_numpy(dtype="int64")
+
+    print("Observations:", len(Y))
+    print("Categories:", np.bincount(Y, minlength=6))
+
+    # 3. Prior predictive simulation
+
+    rng = np.random.default_rng(2026)
+    n_prior = 1000
+
+    bX_prior = stats.norm.rvs(
+        0, 1, size=n_prior, random_state=rng
+    )
+
+    bC_prior = stats.norm.rvs(
+        0, 1, size=n_prior, random_state=rng
+    )
+
+    k1_prior = stats.norm.rvs(
+        0, 2, size=n_prior, random_state=rng
+    )
+
+    delta_prior = stats.halfnorm.rvs(
+        scale=1.5,
+        size=(n_prior, 4),
+        random_state=rng
+    )
+
+    cuts_prior = np.column_stack([
+        k1_prior,
+        k1_prior[:, None] + np.cumsum(
+            delta_prior, axis=1
         )
+    ])
 
-    df["X"] = (
-        df["grid_advantage"] - x_mean
-    ) / x_sd
+    # Original reference: X=0, C=0
 
-    df["C"] = (
-        df["recent_points"] - c_mean
-    ) / c_sd
-
-    return df, (x_mean, x_sd)
-
-
-# ============================================================
-# 3. Descriptive Statistics
-# ============================================================
-
-def plot_descriptives(df, output):
-
-    print("Observations:", len(df))
-    print("Races:", df["raceId"].nunique())
+    baseline = expit(-cuts_prior[:, 3])
 
     print(
-        df[
-            [
-                "gridPositionNumber",
-                "positionNumber",
-                "recent_points",
-                "Y"
-            ]
-        ].describe()
+        "Prior P(top 4) at X=C=0:",
+        np.quantile(baseline, [0.055, 0.5, 0.945])
     )
 
-    print(
-        "Tier counts:",
-        df["Y"].value_counts().sort_index().to_dict()
-    )
+    fig, ax = plt.subplots()
 
-    fig, axes = plt.subplots(
-        1, 3, figsize=(11, 3)
-    )
+    ax.hist(baseline, bins=30)
 
-    axes[0].hist(
-        df["gridPositionNumber"],
-        bins=20
-    )
-
-    axes[0].set(
-        xlabel="Starting Grid",
-        ylabel="Count"
-    )
-
-    axes[1].hist(
-        df["recent_points"],
-        bins=20
-    )
-
-    axes[1].set(
-        xlabel="Previous 5 GP Team Points"
-    )
-
-    axes[2].bar(
-        range(1, 7),
-        np.bincount(df["Y"], minlength=6)
-    )
-
-    axes[2].set(
-        xlabel="Finishing Tier (1-6)",
-        ylabel="Count"
+    ax.set(
+        xlabel="Prior P(top 4), X=0, C=0",
+        ylabel="Frequency"
     )
 
     fig.tight_layout()
-
     fig.savefig(
-        output / "01_data_summary.png",
-        dpi=180
+        RESULTS / "01_prior_baseline.png", dpi=160
     )
-
     plt.close(fig)
 
+    # NEW: Prior predictive for different X and C
 
-# ============================================================
-# 4. Ordered Logistic Probabilities
-# ============================================================
+    x_values = np.linspace(-2, 2, 50)
 
-def ordinal_probabilities(phi, cuts):
+    fig, ax = plt.subplots(figsize=(8, 4.5))
 
-    cumulative = expit(
-        np.asarray(cuts)[None, :]
-        - np.asarray(phi)[:, None]
-    )
+    for c_value in [-1, 0, 1]:
 
-    probs = np.diff(
-        np.column_stack(
-            (
-                np.zeros(len(phi)),
-                cumulative,
-                np.ones(len(phi))
-            )
-        ),
-        axis=1
-    )
-
-    return np.maximum(probs, 0)
-
-
-def sample_ordinal(phi, cuts, rng):
-
-    cumulative = expit(
-        np.asarray(cuts)[None, :]
-        - np.asarray(phi)[:, None]
-    )
-
-    return (
-        rng.random(len(phi))[:, None]
-        > cumulative
-    ).sum(axis=1).astype(int)
-
-
-# ============================================================
-# 5. Prior Predictive Simulation
-# ============================================================
-
-def prior_simulation(output):
-
-    rng = np.random.default_rng(SEED)
-
-    n = 1200
-
-    # Draw samples from prior distributions.
-
-    beta_x = stats.norm.rvs(
-        0, 1,
-        size=n,
-        random_state=rng
-    )
-
-    beta_c = stats.norm.rvs(
-        0, 1,
-        size=n,
-        random_state=rng
-    )
-
-    k1 = stats.norm.rvs(
-        0, 2,
-        size=n,
-        random_state=rng
-    )
-
-    delta = stats.halfnorm.rvs(
-        scale=1.5,
-        size=(n, 4),
-        random_state=rng
-    )
-
-    # Construct ordered cutpoints.
-
-    cuts = np.column_stack(
-        (
-            k1,
-            k1[:, None] + np.cumsum(
-                delta, axis=1
-            )
-        )
-    )
-
-    assert (
-        np.diff(cuts, axis=1) > 0
-    ).all()
-
-    x = np.linspace(-2, 2, 60)
-
-    fig, ax = plt.subplots(
-        figsize=(7, 4)
-    )
-
-    for c in [-1, 0, 1]:
-
-        eta = (
-            beta_x[:, None] * x[None, :]
-            + beta_c[:, None] * c
+        phi = (
+            bX_prior[:, None] * x_values[None, :]
+            + bC_prior[:, None] * c_value
         )
 
         top4 = expit(
-            eta - cuts[:, 3, None]
+            phi - cuts_prior[:, 3, None]
         )
 
-        ax.plot(
-            x,
-            np.median(top4, axis=0),
-            label=f"C={c}"
+        lower, median, upper = np.quantile(
+            top4,
+            [0.055, 0.5, 0.945],
+            axis=0
+        )
+
+        line, = ax.plot(
+            x_values, median,
+            label=f"C = {c_value}"
+        )
+
+        ax.fill_between(
+            x_values, lower, upper,
+            color=line.get_color(),
+            alpha=0.09
         )
 
     ax.set(
-        xlabel="Standardized Starting Grid Advantage",
-        ylabel="Prior Median P(Top Four)",
-        title="Prior Predictive Check"
+        xlabel="Standardized grid advantage X",
+        ylabel="Prior P(top 4)",
+        title="Prior Predictive: Median and 89% Interval",
+        ylim=(0, 1)
     )
 
     ax.legend()
     fig.tight_layout()
 
     fig.savefig(
-        output / "02_prior_predictive.png",
-        dpi=180
+        RESULTS / "02_prior_predictive_X_C.png",
+        dpi=160
     )
-
     plt.close(fig)
 
-    print(
-        "Prior P(top-four) quantiles:",
-        np.quantile(
-            expit(-cuts[:, 3]),
-            [0.055, 0.5, 0.945]
-        )
+    # 4. Parameter recovery using simulated data
+
+    rng = np.random.default_rng(123)
+
+    C_sim = rng.normal(size=1200)
+
+    X_sim = (
+        0.6 * C_sim
+        + 0.8 * rng.normal(size=1200)
     )
 
-    print(
-        "Check prior plausibility before interpreting results."
+    true_bX = 0.8
+    true_bC = 0.6
+
+    true_kappa = np.array([
+        -2, -0.8, 0.3, 1.5, 2.7
+    ])
+
+    phi_sim = (
+        true_bX * X_sim
+        + true_bC * C_sim
     )
 
+    Y_sim = sample_tiers(
+        phi_sim, true_kappa, rng
+    )
 
-# ============================================================
-# 6. Build Bayesian Ordered Logistic Model
-# ============================================================
+    sim_model = make_model(X_sim, C_sim, Y_sim)
 
-def make_model(pm, x, c, y, adjusted):
-
-    with pm.Model() as model:
-
-        beta_x = pm.Normal(
-            "beta_x",
-            mu=0,
-            sigma=1
-        )
-
-        phi = beta_x * x
-
-        # Add confounder for adjusted model.
-
-        if adjusted:
-
-            beta_c = pm.Normal(
-                "beta_c",
-                mu=0,
-                sigma=1
-            )
-
-            phi = phi + beta_c * c
-
-        # Cutpoint priors.
-
-        kappa1 = pm.Normal(
-            "kappa1",
-            mu=0,
-            sigma=2
+    with sim_model:
+        sim_fit = pm.sample(
+            draws=1000,
+            tune=1000,
+            chains=4,
+            cores=2,
+            random_seed=123,
+            target_accept=0.95
         )
 
-        delta = pm.HalfNormal(
-            "delta",
-            sigma=1.5,
-            shape=4
-        )
-
-        cutpoints = pm.Deterministic(
-            "cutpoints",
-            pm.math.concatenate(
-                [
-                    pm.math.stack([kappa1]),
-                    kappa1 + pm.math.cumsum(delta)
-                ]
-            )
-        )
-
-        # Outcome likelihood.
-
-        pm.OrderedLogistic(
-            "tier",
-            eta=phi,
-            cutpoints=cutpoints,
-            observed=y,
-            compute_p=False
-        )
-
-    return model
-
-
-# ============================================================
-# 7. MCMC Sampling
-# ============================================================
-
-def sample_model(pm, model, quick=False, seed=SEED):
-
-    if quick:
-
-        draws = 250
-        tune = 250
-        chains = 2
-
-    else:
-
-        draws = 1000
-        tune = 1000
-        chains = 4
-
-    with model:
-
-        idata = pm.sample(
-            draws=draws,
-            tune=tune,
-            chains=chains,
-            cores=min(chains, 2),
-            target_accept=0.95,
-            random_seed=seed,
-            return_inferencedata=True
-        )
-
-    return idata
-
-
-# ============================================================
-# 8. Model Validation Using Simulated Data
-# ============================================================
-
-def simulation_validation(pm, az, output, quick):
-
-    rng = np.random.default_rng(2027)
-
-    n = 750 if quick else 1500
-
-    # Generate simulated confounder and treatment.
-
-    c = rng.normal(size=n)
-
-    x = (
-        0.5 * c
-        + np.sqrt(0.75) * rng.normal(size=n)
-    )
-
-    # Known parameter values.
-
-    true_x = 0.8
-    true_c = 0.6
-
-    true_cuts = np.array(
-        [-2, -0.8, 0.3, 1.5, 2.7]
-    )
-
-    phi = (
-        true_x * x
-        + true_c * c
-    )
-
-    y = sample_ordinal(
-        phi,
-        true_cuts,
-        rng
-    )
-
-    # Fit adjusted model to simulated data.
-
-    model = make_model(
-        pm,
-        x,
-        c,
-        y,
-        adjusted=True
-    )
-
-    idata = sample_model(
-        pm,
-        model,
-        quick,
-        seed=2028
-    )
-
-    summary = az.summary(
-        idata,
-        var_names=[
-            "beta_x",
-            "beta_c",
-            "cutpoints"
-        ],
+    sim_summary = az.summary(
+        sim_fit,
+        var_names=["bX", "bC", "kappa"],
         hdi_prob=0.89
     )
 
-    summary.to_csv(
-        output / "simulation_recovery.csv"
+    sim_summary.to_csv(
+        RESULTS / "simulation_recovery.csv"
     )
 
-    print(
-        "True beta_x = 0.8; true beta_c = 0.6"
-    )
+    print("Simulated true bX=0.8, true bC=0.6")
+    print(sim_summary.loc[["bX", "bC"]])
 
-    print(
-        summary.loc[
-            ["beta_x", "beta_c"]
-        ]
-    )
-
-    # FIXED: Avoid ArviZ ref_val dictionary error.
-
-    axes = az.plot_posterior(
-        idata,
-        var_names=["beta_x", "beta_c"],
-        hdi_prob=0.89
-    )
-
-    axes = np.asarray(axes).flatten()
-
-    # Add true parameter reference lines.
+    axes = np.asarray(
+        az.plot_posterior(
+            sim_fit,
+            var_names=["bX", "bC"],
+            hdi_prob=0.89
+        )
+    ).ravel()
 
     axes[0].axvline(
-        true_x,
-        color="red",
-        linestyle="--",
-        label="True beta_x"
+        true_bX, color="red", linestyle="--"
     )
 
     axes[1].axvline(
-        true_c,
-        color="red",
-        linestyle="--",
-        label="True beta_c"
+        true_bC, color="red", linestyle="--"
     )
-
-    for ax in axes[:2]:
-        ax.legend()
 
     plt.tight_layout()
-
     plt.savefig(
-        output / "03_parameter_recovery.png",
-        dpi=180
+        RESULTS / "03_parameter_recovery.png",
+        dpi=160
     )
-
     plt.close("all")
 
+    # 5. Fit two real-data models
 
-# ============================================================
-# 9. Posterior Diagnostics
-# ============================================================
+    # Model 1: Without confounder C
 
-def diagnostics(az, idata, label, output):
+    m1 = make_model(X, C, Y, adjusted=False)
 
-    names = [
-        "beta_x",
-        "cutpoints"
-    ]
+    with m1:
+        fit1 = pm.sample(
+            draws=1000,
+            tune=1000,
+            chains=4,
+            cores=2,
+            random_seed=123,
+            target_accept=0.95
+        )
 
-    if label == "adjusted":
+    # Model 2: With confounder C
 
-        names = [
-            "beta_x",
-            "beta_c",
-            "cutpoints"
-        ]
+    m2 = make_model(X, C, Y, adjusted=True)
 
-    table = az.summary(
-        idata,
-        var_names=names,
+    with m2:
+        fit2 = pm.sample(
+            draws=1000,
+            tune=1000,
+            chains=4,
+            cores=2,
+            random_seed=124,
+            target_accept=0.95
+        )
+
+    # Posterior summaries and diagnostics
+
+    s1 = az.summary(
+        fit1,
+        var_names=["bX", "kappa"],
         hdi_prob=0.89
     )
 
-    table.to_csv(
-        output / f"{label}_posterior_summary.csv"
+    s2 = az.summary(
+        fit2,
+        var_names=["bX", "bC", "kappa"],
+        hdi_prob=0.89
     )
 
-    divergences = int(
-        idata.sample_stats["diverging"].sum().values
-    )
+    print("Model 1:\n", s1)
+    print("Model 2:\n", s2)
 
-    print(
-        f"{label}: divergences = {divergences}"
-    )
+    s1.to_csv(RESULTS / "model1_summary.csv")
+    s2.to_csv(RESULTS / "model2_summary.csv")
 
-    coefficients = [
-        v for v in ["beta_x", "beta_c"]
-        if v in table.index
-    ]
-
-    print(table.loc[coefficients])
-
-    if (
-        divergences
-        or (table["r_hat"] > 1.01).any()
-    ):
-
+    for name, fit in [
+        ("Model 1", fit1),
+        ("Model 2", fit2)
+    ]:
         print(
-            "WARNING: Investigate sampling diagnostics."
+            name, "divergences:",
+            int(fit.sample_stats["diverging"].sum())
         )
 
-    variables = ["beta_x"]
-
-    if label == "adjusted":
-        variables.append("beta_c")
-
     az.plot_trace(
-        idata,
-        var_names=variables
+        fit2,
+        var_names=["bX", "bC"]
     )
 
     plt.tight_layout()
-
     plt.savefig(
-        output / f"{label}_trace.png",
-        dpi=180
+        RESULTS / "04_mcmc_trace.png", dpi=160
     )
-
     plt.close("all")
 
+    # 6. Compare Model 1 and Model 2
 
-# ============================================================
-# 10. Extract Posterior Samples
-# ============================================================
+    b1 = fit1.posterior["bX"].values.reshape(-1)
+    bX = fit2.posterior["bX"].values.reshape(-1)
 
-def posterior_arrays(idata):
+    fig, ax = plt.subplots(figsize=(7, 4))
 
-    p = idata.posterior
-
-    beta_x = p["beta_x"].values.reshape(-1)
-
-    beta_c = p["beta_c"].values.reshape(-1)
-
-    cuts = p["cutpoints"].values.reshape(-1, 5)
-
-    return beta_x, beta_c, cuts
-
-
-# ============================================================
-# 11. Compare Models With and Without Confounder
-# ============================================================
-
-def compare_models(unadjusted, adjusted, output):
-
-    b1 = (
-        unadjusted.posterior["beta_x"]
-        .values.reshape(-1)
-    )
-
-    b2 = (
-        adjusted.posterior["beta_x"]
-        .values.reshape(-1)
-    )
-
-    fig, ax = plt.subplots(
-        figsize=(7, 4)
+    ax.hist(
+        b1, bins=35, density=True,
+        alpha=0.5, label="Model 1 (no C)"
     )
 
     ax.hist(
-        b1,
-        bins=35,
-        density=True,
-        alpha=0.5,
-        label="Without Confounder"
-    )
-
-    ax.hist(
-        b2,
-        bins=35,
-        density=True,
-        alpha=0.5,
-        label="With Confounder"
+        bX, bins=35, density=True,
+        alpha=0.5, label="Model 2 (with C)"
     )
 
     ax.axvline(
-        0,
-        linestyle="--",
-        color="black"
+        0, color="black", linestyle="--"
     )
 
     ax.set(
-        xlabel="Posterior beta_x",
+        xlabel="Posterior bX",
         ylabel="Density"
     )
 
@@ -827,620 +454,196 @@ def compare_models(unadjusted, adjusted, output):
     fig.tight_layout()
 
     fig.savefig(
-        output / "04_compare_models.png",
-        dpi=180
+        RESULTS / "05_compare_models.png", dpi=160
     )
-
     plt.close(fig)
 
-    print(
-        "Unadjusted beta_x mean:",
-        b1.mean()
+    # 7. Posterior predictive check
+
+    post = fit2.posterior
+
+    bC = post["bC"].values.reshape(-1)
+    kappa = post["kappa"].values.reshape(-1, 5)
+
+    selected = np.linspace(
+        0, len(bX) - 1, 300, dtype=int
     )
 
-    print(
-        "Adjusted beta_x mean:",
-        b2.mean()
-    )
+    rng = np.random.default_rng(321)
 
-    print(
-        "Adjusted P(beta_x > 0):",
-        (b2 > 0).mean()
-    )
+    expected_freq = []
+    replicated_freq = []
 
+    for j in selected:
 
-# ============================================================
-# 12. Posterior Predictive Checks
-# ============================================================
+        phi = bX[j] * X + bC[j] * C
 
-def posterior_predictions(df, idata, x_scale, output):
-
-    x = df["X"].to_numpy()
-    c = df["C"].to_numpy()
-    y = df["Y"].to_numpy()
-
-    bx, bc, cuts = posterior_arrays(idata)
-
-    indices = np.linspace(
-        0,
-        len(bx) - 1,
-        min(300, len(bx)),
-        dtype=int
-    )
-
-    rng = np.random.default_rng(2029)
-
-    expected = []
-    replicated = []
-
-    for j in indices:
-
-        phi = (
-            bx[j] * x
-            + bc[j] * c
+        cumulative = expit(
+            kappa[j][None, :] - phi[:, None]
         )
 
-        p = ordinal_probabilities(
-            phi,
-            cuts[j]
+        probs = np.diff(
+            np.column_stack([
+                np.zeros(len(Y)),
+                cumulative,
+                np.ones(len(Y))
+            ]),
+            axis=1
         )
 
-        expected.append(
-            p.mean(axis=0)
+        expected_freq.append(
+            probs.mean(axis=0)
         )
 
-        y_new = sample_ordinal(
-            phi,
-            cuts[j],
-            rng
-        )
+        y_rep = (
+            rng.uniform(size=len(Y))[:, None] > cumulative
+        ).sum(axis=1)
 
-        replicated.append(
+        replicated_freq.append(
             np.bincount(
-                y_new,
-                minlength=6
-            ) / len(y_new)
+                y_rep, minlength=6
+            ) / len(Y)
         )
 
-    expected = np.asarray(expected)
-    replicated = np.asarray(replicated)
+    expected_freq = np.array(expected_freq)
+    replicated_freq = np.array(replicated_freq)
 
     observed = (
-        np.bincount(y, minlength=6) / len(y)
+        np.bincount(Y, minlength=6) / len(Y)
     )
 
-    mean = expected.mean(axis=0)
+    predicted = expected_freq.mean(axis=0)
 
-    lo, hi = np.quantile(
-        expected,
+    mean_lo, mean_hi = np.quantile(
+        expected_freq,
         [0.055, 0.945],
         axis=0
     )
 
-    rep_lo, rep_hi = np.quantile(
-        replicated,
+    pred_lo, pred_hi = np.quantile(
+        replicated_freq,
         [0.055, 0.945],
         axis=0
     )
 
-    xx = np.arange(1, 7)
+    x = np.arange(6)
 
-    fig, ax = plt.subplots(
-        figsize=(9, 4.5)
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+
+    ax.bar(
+        x - 0.16, observed,
+        width=0.32, label="Observed"
     )
 
     ax.bar(
-        xx - 0.17,
-        observed,
-        width=0.34,
-        label="Observed"
+        x + 0.16, predicted,
+        width=0.32, label="Posterior Mean"
     )
 
-    ax.bar(
-        xx + 0.17,
-        mean,
-        width=0.34,
-        label="Posterior Mean"
-    )
+    # Uncertainty of posterior mean
 
     ax.errorbar(
-        xx + 0.17,
-        mean,
-        yerr=np.vstack(
-            (mean - lo, hi - mean)
-        ),
+        x + 0.16,
+        predicted,
+        yerr=[
+            np.maximum(predicted - mean_lo, 0),
+            np.maximum(mean_hi - predicted, 0)
+        ],
         fmt="none",
         capsize=3,
-        label="89% Mean Uncertainty"
+        label="89% Mean Interval"
     )
 
+    # Uncertainty of replicated predictions
+
     ax.vlines(
-        xx + 0.40,
-        rep_lo,
-        rep_hi,
+        x + 0.37,
+        pred_lo,
+        pred_hi,
         linewidth=3,
         label="89% Predictive Interval"
     )
 
     ax.set(
-        xlabel="Performance Tier (1-6)",
-        ylabel="Frequency",
-        xticks=xx
+        xlabel="Finishing Category (0-5)",
+        ylabel="Proportion",
+        xticks=x
     )
 
     ax.legend(fontsize=8)
     fig.tight_layout()
 
     fig.savefig(
-        output / "05_posterior_predictive.png",
-        dpi=180
+        RESULTS / "06_posterior_predictive.png",
+        dpi=160
     )
-
     plt.close(fig)
 
-    # ========================================================
-    # 13. Estimate Grid 2 vs Grid 10 Effect
-    # ========================================================
+    # 8. Grid 2 vs Grid 10 Top-four probability
 
-    x_mean, x_sd = x_scale
+    X2 = (-2 - x_mean) / x_sd
+    X10 = (-10 - x_mean) / x_sd
 
-    x2 = (-2 - x_mean) / x_sd
-    x10 = (-10 - x_mean) / x_sd
+    p2 = np.array([
+        expit(
+            bX[j] * X2
+            + bC[j] * C
+            - kappa[j, 3]
+        ).mean()
+        for j in range(len(bX))
+    ])
 
-    p2 = []
-    p10 = []
+    p10 = np.array([
+        expit(
+            bX[j] * X10
+            + bC[j] * C
+            - kappa[j, 3]
+        ).mean()
+        for j in range(len(bX))
+    ])
 
-    for j in indices:
+    effect = p2 - p10
 
-        # Probability of finishing in top four.
-
-        p2.append(
-            expit(
-                bx[j] * x2
-                + bc[j] * c
-                - cuts[j, 3]
-            ).mean()
-        )
-
-        p10.append(
-            expit(
-                bx[j] * x10
-                + bc[j] * c
-                - cuts[j, 3]
-            ).mean()
-        )
-
-    p2 = np.asarray(p2)
-    p10 = np.asarray(p10)
-
-    diff = p2 - p10
-
-    rows = []
-
-    scenarios = [
-        ("Grid 2", p2),
-        ("Grid 10", p10),
-        ("Difference", diff)
-    ]
-
-    for name, values in scenarios:
-
-        lower, upper = np.quantile(
-            values,
-            [0.055, 0.945]
-        )
-
-        rows.append(
-            {
-                "scenario": name,
-                "mean": values.mean(),
-                "5.5%": lower,
-                "94.5%": upper
-            }
-        )
-
-    table = pd.DataFrame(rows)
+    print("P(top 4 | Grid 2):", p2.mean())
+    print("P(top 4 | Grid 10):", p10.mean())
+    print("Difference:", effect.mean())
 
     print(
-        table.to_string(index=False)
+        "89% percentile interval:",
+        np.quantile(effect, [0.055, 0.945])
     )
 
-    table.to_csv(
-        output / "06_topfour_contrast.csv",
+    pd.DataFrame({
+        "P_grid2": p2,
+        "P_grid10": p10,
+        "difference": effect
+    }).to_csv(
+        RESULTS / "top4_posterior_draws.csv",
         index=False
     )
 
-    fig, ax = plt.subplots(
-        figsize=(7, 3.5)
-    )
+    fig, ax = plt.subplots(figsize=(7, 4))
 
-    ax.hist(
-        diff,
-        bins=35
-    )
+    ax.hist(effect, bins=35)
 
     ax.axvline(
-        0,
-        linestyle="--",
-        color="black"
+        0, color="black", linestyle="--"
     )
 
     ax.set(
-        xlabel="P(Top Four | Grid 2) - P(Top Four | Grid 10)",
+        xlabel="P(top 4 | Grid 2) - P(top 4 | Grid 10)",
         ylabel="Posterior Draws"
     )
 
     fig.tight_layout()
 
     fig.savefig(
-        output / "06_topfour_contrast.png",
-        dpi=180
+        RESULTS / "07_top4_difference.png",
+        dpi=160
     )
-
     plt.close(fig)
 
-
-# ============================================================
-# 14. Self-Test
-# ============================================================
-
-def self_test():
-
-    rows = []
-
-    for round_number in range(1, 8):
-
-        for constructor in ["teamA", "teamB"]:
-
-            for driver_number in [1, 2]:
-
-                rows.append(
-                    {
-                        "raceId": round_number,
-                        "year": 2020,
-                        "round": round_number,
-                        "driverId": (
-                            constructor + str(driver_number)
-                        ),
-                        "constructorId": constructor,
-                        "gridPositionNumber": (
-                            driver_number
-                            + (
-                                0 if constructor == "teamA"
-                                else 5
-                            )
-                        ),
-                        "positionNumber": (
-                            driver_number
-                            + (
-                                0 if constructor == "teamA"
-                                else 5
-                            )
-                        ),
-                        "points": (
-                            round_number
-                            if constructor == "teamA"
-                            else 1
-                        ),
-                        "reasonRetired": ""
-                    }
-                )
-
-    toy = pd.DataFrame(rows)
-
-    df, scale = prepare_data(
-        toy, 2020, 2020
-    )
-
-    a6 = df.loc[
-        (df["round"] == 6)
-        & (df["constructorId"] == "teamA")
-    ]
-
-    assert (
-        a6["recent_points"] == 30
-    ).all()
-
-    a7 = df.loc[
-        (df["round"] == 7)
-        & (df["constructorId"] == "teamA")
-    ]
-
-    assert (
-        a7["recent_points"] == 40
-    ).all()
-
-    # Check no current-race data leakage.
-
-    changed = toy.copy()
-
-    changed.loc[
-        (changed["round"] == 6)
-        & (changed["constructorId"] == "teamA"),
-        "points"
-    ] = 999
-
-    changed_df, _ = prepare_data(
-        changed, 2020, 2020
-    )
-
-    changed_a6 = changed_df.loc[
-        (changed_df["round"] == 6)
-        & (changed_df["constructorId"] == "teamA")
-    ]
-
-    assert (
-        changed_a6["recent_points"] == 30
-    ).all()
-
-    # Check retirement handling.
-
-    retired = toy.copy()
-
-    retired.loc[
-        (retired["round"] == 6)
-        & (retired["driverId"] == "teamA1"),
-        "reasonRetired"
-    ] = "Engine"
-
-    retired_df, _ = prepare_data(
-        retired, 2020, 2020
-    )
-
-    assert not (
-        (retired_df["round"] == 6)
-        & (retired_df["driverId"] == "teamA1")
-    ).any()
-
-    # Verify categories.
-
-    assert (df["round"] >= 6).all()
-    assert df["Y"].between(0, 5).all()
-
-    assert performance_tier(1) == 5
-    assert performance_tier(4) == 4
-    assert performance_tier(10) == 2
-    assert performance_tier(16) == 0
-
-    cuts = np.array(
-        [-2, -1, 0, 1, 2]
-    )
-
-    phi = np.zeros(1000)
-
-    p = ordinal_probabilities(
-        phi, cuts
-    )
-
-    assert np.allclose(
-        p.sum(axis=1), 1
-    )
-
-    assert (p >= 0).all()
-
-    y = sample_ordinal(
-        phi,
-        cuts,
-        np.random.default_rng(1)
-    )
-
-    assert y.min() >= 0
-    assert y.max() <= 5
-
-    print(
-        "SELF-TEST PASS: previous five races, "
-        "no current-race leak, tiers, ordinal probabilities."
-    )
-
-
-# ============================================================
-# 15. Main Function
-# ============================================================
-
-def main():
-
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--data-dir",
-        default="Data"
-    )
-
-    parser.add_argument(
-        "--output-dir",
-        default="Results"
-    )
-
-    parser.add_argument(
-        "--start-year",
-        type=int,
-        default=2014
-    )
-
-    parser.add_argument(
-        "--end-year",
-        type=int,
-        default=2025
-    )
-
-    parser.add_argument(
-        "--quick",
-        action="store_true"
-    )
-
-    parser.add_argument(
-        "--self-test",
-        action="store_true"
-    )
-
-    args = parser.parse_args()
-
-    # Self-test without requiring PyMC.
-
-    if args.self_test:
-        self_test()
-        return
-
-    # Import PyMC and ArviZ.
-
-    try:
-        import pymc as pm
-        import arviz as az
-
-    except ImportError as exc:
-
-        raise RuntimeError(
-            'Install compatible PyMC and ArviZ versions.'
-        ) from exc
-
-    # Create Results folder.
-
-    out = Path(args.output_dir)
-
-    out.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    # Load real dataset.
-
-    path = (
-        Path(args.data_dir)
-        / "f1db-races-race-results.csv"
-    )
-
-    if not path.is_file():
-
-        raise FileNotFoundError(
-            f"CSV not found: {path}"
-        )
-
-    results = pd.read_csv(
-        path,
-        low_memory=False
-    )
-
-    df, x_scale = prepare_data(
-        results,
-        args.start_year,
-        args.end_year
-    )
-
-    df.to_csv(
-        out / "f1_prepared_observed_data.csv",
-        index=False
-    )
-
-    # Descriptive analysis.
-
-    plot_descriptives(df, out)
-
-    # Prior predictive simulation.
-
-    prior_simulation(out)
-
-    # Validate model using simulated data.
-
-    print(
-        "\nValidating model on simulated data..."
-    )
-
-    simulation_validation(
-        pm,
-        az,
-        out,
-        args.quick
-    )
-
-    # Get standardized variables.
-
-    x = df["X"].to_numpy()
-    c = df["C"].to_numpy()
-    y = df["Y"].to_numpy()
-
-    # Model 1: Without confounder.
-
-    print(
-        "\nModel 1: Without Confounder"
-    )
-
-    m1 = make_model(
-        pm,
-        x,
-        c,
-        y,
-        adjusted=False
-    )
-
-    fit1 = sample_model(
-        pm,
-        m1,
-        args.quick,
-        seed=2026
-    )
-
-    diagnostics(
-        az,
-        fit1,
-        "unadjusted",
-        out
-    )
-
-    # Model 2: With confounder.
-
-    print(
-        "\nModel 2: With Confounder"
-    )
-
-    m2 = make_model(
-        pm,
-        x,
-        c,
-        y,
-        adjusted=True
-    )
-
-    fit2 = sample_model(
-        pm,
-        m2,
-        args.quick,
-        seed=2027
-    )
-
-    diagnostics(
-        az,
-        fit2,
-        "adjusted",
-        out
-    )
-
-    # Compare the two models.
-
-    compare_models(
-        fit1,
-        fit2,
-        out
-    )
-
-    # Posterior predictive check and causal contrast.
-
-    posterior_predictions(
-        df,
-        fit2,
-        x_scale,
-        out
-    )
-
-    print(
-        "\nDone. Outputs in:",
-        out.resolve()
-    )
-
-    print(
-        "Discuss prior plausibility, diagnostics, "
-        "DNF selection bias, unmeasured confounding, "
-        "repeated drivers/races, and grid-slot interference."
-    )
+    print("Saved results in:", RESULTS.resolve())
 
 
 if __name__ == "__main__":
